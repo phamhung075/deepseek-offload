@@ -26,3 +26,11 @@
       - id: deepseek-v4-flash-vision-exp
         name: DeepSeek-V4-Flash-Vision-Exp
         inputModalities: ['text', 'image']
+    # Retry a model request inside the turn when DeepSeek breaks one response
+    # mid-stream (MALFORMED_RESPONSE: truncated tool JSON or a second
+    # message_start; STREAM_CLOSED: cut before message_stop). The Harness default
+    # list lacks both, so one broken stream used to end the whole job.
+    retryPolicy:
+      mode: normal
+      maxRetries: 5
+      retryableCodes: ['EMPTY_RESPONSE', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT', 'STREAM_CLOSED', 'MALFORMED_RESPONSE']

@@ -78,6 +78,22 @@ const ACP_BEGIN = '# deepseek-offload: acp delegation model pin — begin'
 const ACP_END = '# deepseek-offload: acp delegation model pin — end'
 const CATALOG_BEGIN = '# deepseek-offload: acp model catalog — begin'
 const CATALOG_END = '# deepseek-offload: acp model catalog — end'
+
+/**
+ * Model-request failure codes the `acp` provider retries inside the turn.
+ *
+ * The Harness default retries only EMPTY_RESPONSE, RATE_LIMIT, SERVER, TIMEOUT
+ * and TRANSPORT. DeepSeek's Messages stream also breaks mid-response: a stalled
+ * generation closed with truncated tool JSON (`tool input is invalid JSON`), or a
+ * second `message_start` spliced into the same stream (`duplicate message_start`),
+ * both MALFORMED_RESPONSE, and a stream cut before `message_stop` (STREAM_CLOSED).
+ * A failed attempt is never durable, so repeating the request is safe; without
+ * these codes one broken stream ends the whole job.
+ */
+const ACP_RETRYABLE_CODES = Object.freeze([
+  'EMPTY_RESPONSE', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT', 'STREAM_CLOSED', 'MALFORMED_RESPONSE',
+])
+
 const PLUGIN_BEGIN = '# deepseek-offload: workspace grouping plugin — begin'
 const PLUGIN_END = '# deepseek-offload: workspace grouping plugin — end'
 
@@ -98,7 +114,7 @@ const warn = (...parts) => process.stderr.write(`deepseek-offload: ${parts.join(
 
 /** Text-surgery and project-wiring helpers, exported for tests; `main` is the only entry point. */
 export {
-  acpCatalogRows, applyOrchestratorRule, hasRows, linkEntry, projectLinks,
+  ACP_RETRYABLE_CODES, acpCatalogBlock, acpCatalogRows, applyOrchestratorRule, hasRows, linkEntry, projectLinks,
   removeOrchestratorRule, ruleInjection, RULE_BEGIN, RULE_END, RULE_SENTINEL,
   stripFencedBlock, stripLoaderRow,
 }
@@ -621,7 +637,32 @@ function acpCatalogRows(model) {
 }
 
 /**
- * Ensure the `acp` profile's catalog declares the pinned model.
+ * The fenced `llm-deepseek` row the installer owns in the `acp` profile: the
+ * pinned model's catalog entry and the provider retry policy.
+ * @param model - the pinned model id.
+ * @returns the block text, fence lines included.
+ */
+function acpCatalogBlock(model) {
+  return [
+    CATALOG_BEGIN,
+    '- id: llm-deepseek',
+    '  config:',
+    '    models:',
+    ...acpCatalogRows(model).flatMap(row => [
+      `      - id: ${row.id}`,
+      `        name: ${row.name}`,
+      `        inputModalities: [${row.inputModalities.map(modality => `'${modality}'`).join(', ')}]`,
+    ]),
+    '    retryPolicy:',
+    '      mode: normal',
+    '      maxRetries: 5',
+    `      retryableCodes: [${ACP_RETRYABLE_CODES.map(code => `'${code}'`).join(', ')}]`,
+    CATALOG_END,
+  ].join('\n')
+}
+
+/**
+ * Ensure the `acp` profile's catalog declares the pinned model and its retry policy.
  *
  * Without this row the pin still works but is text-only: it names an id the
  * provider's own catalog does not carry, and every image job under it fails.
@@ -631,18 +672,7 @@ function acpCatalogRows(model) {
 function ensureAcpCatalog(file) {
   const source = readText(file)
   const pinned = acpModel()
-  const block = [
-    CATALOG_BEGIN,
-    '- id: llm-deepseek',
-    '  config:',
-    '    models:',
-    ...acpCatalogRows(pinned).flatMap(row => [
-      `      - id: ${row.id}`,
-      `        name: ${row.name}`,
-      `        inputModalities: [${row.inputModalities.map(modality => `'${modality}'`).join(', ')}]`,
-    ]),
-    CATALOG_END,
-  ].join('\n')
+  const block = acpCatalogBlock(pinned)
   if (source.includes(CATALOG_BEGIN)) {
     if (stripFencedBlock(source, CATALOG_BEGIN, CATALOG_END).block === block) {
       log(`unchanged  ${file} (managed model catalog)`)

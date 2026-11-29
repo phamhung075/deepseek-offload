@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { afterEach, test } from 'node:test'
 import {
-  acpCatalogRows, applyOrchestratorRule, hasRows, linkEntry, projectLinks,
+  ACP_RETRYABLE_CODES, acpCatalogBlock, acpCatalogRows, applyOrchestratorRule, hasRows, linkEntry, projectLinks,
   removeOrchestratorRule, ruleInjection, RULE_BEGIN, RULE_END,
   stripFencedBlock, stripLoaderRow,
 } from '../install/configure.mjs'
@@ -53,6 +53,17 @@ test('an unknown pin is listed alone and text-only', () => {
   assert.equal(rows.length, 1, 'only the pinned id is listed')
   assert.equal(rows[0].id, 'deepseek-v5-experimental')
   assert.deepEqual(rows[0].inputModalities, ['text'], 'only known ids are declared image-capable')
+})
+
+test('the managed acp row retries a broken DeepSeek stream inside the turn', () => {
+  const block = acpCatalogBlock('deepseek-flash')
+  assert.match(block, /^    retryPolicy:\n      mode: normal\n      maxRetries: 5\n      retryableCodes: \[.*\]$/m)
+  for (const code of ['MALFORMED_RESPONSE', 'STREAM_CLOSED', 'EMPTY_RESPONSE', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT']) {
+    assert.ok(ACP_RETRYABLE_CODES.includes(code), code)
+  }
+  const listed = (text) => text.match(/retryableCodes: \[(.*)\]/)[1]
+  const profile = readFileSync(new URL('../harness/profiles/acp.cordis.patch.yml', import.meta.url), 'utf8')
+  assert.equal(listed(profile), listed(block), 'the reference profile and the installer list the same codes')
 })
 
 test('hasRows sees through comments and blank lines', () => {
