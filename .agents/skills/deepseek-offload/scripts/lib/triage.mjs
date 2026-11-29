@@ -52,6 +52,12 @@ export const TRIAGE_RULES = [
     advice: ({ jobId }) => `check the credentials, then dsh-offload resume ${jobId}`,
   },
   {
+    // The provider broke one response mid-stream; the session and its tools are intact.
+    pattern: /DeepSeek Messages (?:stream|SSE)\b/,
+    kind: 'transient-stream',
+    advice: ({ jobId }) => `DeepSeek broke one response mid-stream (provider glitch, not the task); dsh-offload resume ${jobId}`,
+  },
+  {
     pattern: /ENOTFOUND|ECONNREFUSED|ETIMEDOUT/,
     kind: 'network',
     advice: ({ jobId }) => `transient network failure — dsh-offload resume ${jobId}`,
