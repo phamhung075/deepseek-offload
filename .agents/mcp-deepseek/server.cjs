@@ -18,6 +18,9 @@
  * - `DEEPSEEK_MCP_READ_ONLY=1` pins the job to the read-only file policy through
  *   a `--patch` overlay, so investigation work cannot modify files at all
  *   instead of being asked not to.
+ * - `DEEPSEEK_MCP_GPU=1` binds the host's GPU device nodes into the job's
+ *   Bubblewrap sandbox (`./bwrap-gpu.sh` as the sandbox runner), so CUDA,
+ *   Vulkan and wgpu compute see the real GPU; nothing else is widened.
  *
  * Logs go to stderr only; stdout carries MCP protocol traffic only.
  */
@@ -516,6 +519,86 @@ function ensureReadOnlyPatch() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// GPU device nodes (opt-in)
+// ---------------------------------------------------------------------------
+/** The Bubblewrap runner that adds the GPU device binds to the sandbox profile. */
+const GPU_RUNNER = path.join(__dirname, 'bwrap-gpu.sh')
+
+/**
+ * Whether this bridge exposes the GPU device nodes to every job it spawns.
+ * @returns true only for the exact opt-in value.
+ */
+function gpuRequested() {
+  return process.env.DEEPSEEK_MCP_GPU === '1'
+}
+
+/**
+ * Write the overlay that swaps the sandbox runner for {@link GPU_RUNNER}, and
+ * return its path. It targets the `sandbox` row (the local provider), not
+ * `sandbox-policy`, so it composes with the read-only and git roots overlays:
+ * the file policy and its binds stay exactly as they were.
+ * @returns the overlay path, or null when the runner is missing or the file could not be written.
+ */
+function ensureGpuPatch() {
+  if (!fs.existsSync(GPU_RUNNER)) {
+    log(`gpu runner missing: ${GPU_RUNNER}`)
+    return null
+  }
+  const source = '# Written by deepseek-mcp for DEEPSEEK_MCP_GPU=1.\n'
+    + '# The runner adds a --dev-bind per existing GPU device node after the\n'
+    + '# bwrap profile, so the sandbox sees the GPU and nothing else changes.\n'
+    + '- id: sandbox\n'
+    + '  config:\n'
+    + `    runnerCommand: ${JSON.stringify([GPU_RUNNER])}\n`
+    + `    runnerFailureSignatures: ${JSON.stringify(['bwrap: '])}\n`
+  const digest = crypto.createHash('sha256').update(source).digest('hex').slice(0, 16)
+  const file = path.join(DSH_HOME, `offload-gpu-${digest}.cordis.yml`)
+  try {
+    if (fs.existsSync(file)) return file
+    fs.mkdirSync(DSH_HOME, { recursive: true })
+    const temporary = `${file}.${process.pid}.tmp`
+    fs.writeFileSync(temporary, source)
+    fs.renameSync(temporary, file)
+    return file
+  } catch (error) {
+    log(`gpu overlay could not be written: ${error.message}`)
+    return null
+  }
+}
+
+/** GPU device nodes the runner binds when they exist on this host. */
+const GPU_DEVICE_NODES = ['/dev/nvidiactl', '/dev/nvidia-uvm', '/dev/nvidia-uvm-tools', '/dev/nvidia-modeset', '/dev/dri']
+
+/**
+ * The GPU device nodes present on this host, in the order the runner binds them.
+ * @returns absolute paths; empty on a host without a GPU driver.
+ */
+function gpuDeviceNodes() {
+  let numbered = []
+  try {
+    numbered = fs.readdirSync('/dev').filter((name) => /^nvidia\d+$/.test(name)).sort().map((name) => `/dev/${name}`)
+  } catch {
+    /* no /dev to read: no nodes */
+  }
+  return [...numbered, ...GPU_DEVICE_NODES.filter((node) => fs.existsSync(node))]
+}
+
+/**
+ * The clause the file policy line gains for a GPU job, so the result says
+ * whether the device nodes were bound rather than leaving it to the prompt.
+ * @param gpuPatch - the job's GPU overlay, or null when it could not be written.
+ * @returns a clause starting with `; `, or an empty string when GPU was not requested.
+ */
+function describeGpu(gpuPatch) {
+  if (!gpuRequested()) return ''
+  if (gpuPatch === null) return '; GPU REQUESTED but its overlay could not be written — the job sees no GPU device'
+  const nodes = gpuDeviceNodes()
+  return nodes.length === 0
+    ? `; GPU requested but this host has no GPU device node (overlay ${gpuPatch})`
+    : `; GPU device nodes bound: ${nodes.join(' ')} (overlay ${gpuPatch})`
+}
+
 /**
  * The git directories a commit in `cwd` writes to that sit outside `cwd`. A
  * linked worktree keeps its index and HEAD under `<repo>/.git/worktrees/<name>`
@@ -792,7 +875,8 @@ class AcpClient {
     // Read-only is applied as a late `--patch` overlay rather than an
     // environment default, so a profile that pins sandbox-policy cannot win.
     const readOnlyPatch = readOnlyRequested() ? ensureReadOnlyPatch() : null
-    const patches = [...forkOverlays(), ...(readOnlyPatch === null ? [] : [readOnlyPatch]), ...(options.patches ?? [])]
+    const gpuPatch = gpuRequested() ? ensureGpuPatch() : null
+    const patches = [...forkOverlays(), ...[readOnlyPatch, gpuPatch].filter((patch) => patch !== null), ...(options.patches ?? [])]
     const args = [...launch.args, ...patches.flatMap((patch) => ['--patch', patch])]
     const nodeDir = path.dirname(launch.command)
     const envPath = nodeDir && nodeDir !== '.' ? `${nodeDir}:${process.env.PATH || ''}` : process.env.PATH
@@ -981,7 +1065,7 @@ async function runAgent({ prompt, cwd, onProgress, onSessionId, mcpConfigPath, r
   const gitWrites = describeGitWrites()
   const gitRoots = gitRootsOutside(cwd)
   const gitRootsPatch = gitRoots.length === 0 ? null : ensureGitRootsPatch(gitRoots)
-  const filePolicy = describeFilePolicy(gitRootsPatch, gitRoots)
+  const filePolicy = describeFilePolicy(gitRootsPatch, gitRoots) + describeGpu(gpuRequested() ? ensureGpuPatch() : null)
   return withAcp(PERMISSION, async (client) => {
     client.onText = (text) => { if (onProgress) onProgress(text) }
 
@@ -1090,7 +1174,8 @@ const TOOLS = [
       'The result reports the guard state on a GitWrites line. Tell the job to report only what it ran and ' +
       'observed, never to describe testing it did not do. ' +
       'When this server was started with DEEPSEEK_MCP_READ_ONLY=1 the job also runs under the read-only file ' +
-      'policy, so it cannot modify a file at all; the result reports that on a FilePolicy line.',
+      'policy, so it cannot modify a file at all; the result reports that on a FilePolicy line. ' +
+      'With DEEPSEEK_MCP_GPU=1 the sandbox also binds the GPU device nodes, and the FilePolicy line lists them.',
     inputSchema: {
       type: 'object',
       properties: {

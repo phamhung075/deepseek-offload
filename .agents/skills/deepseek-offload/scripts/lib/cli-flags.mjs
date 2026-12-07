@@ -40,12 +40,12 @@ export const COMMAND_FLAGS = Object.freeze({
   __run: Object.freeze({ name: '__run', boolean: [], value: [] }),
   start: Object.freeze({
     name: 'start',
-    boolean: ['allow-git-write', 'read-only', 'detach', 'json', 'defer-to-off-peak', 'no-project-rules'],
+    boolean: ['allow-git-write', 'read-only', 'gpu', 'detach', 'json', 'defer-to-off-peak', 'no-project-rules'],
     value: ['prompt-file', 'f', 'cwd', 'mcp-config', 'label', 'permission', 'timeout-ms', 'wait-session-ms', 'model', 'effort'],
   }),
   resume: Object.freeze({
     name: 'resume',
-    boolean: ['read-only', 'allow-git-write', 'json', 'no-project-rules'],
+    boolean: ['read-only', 'allow-git-write', 'gpu', 'json', 'no-project-rules'],
     value: ['prompt-file', 'f', 'session', 'cwd', 'label', 'timeout-ms', 'mcp-config', 'model', 'effort'],
   }),
   status: Object.freeze({ name: 'status', boolean: ['json', 'log'], value: [] }),

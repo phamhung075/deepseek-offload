@@ -13,6 +13,7 @@ description: >-
   how to follow a running job in the web GUI and from the durable log, prompt
   contracts for self-contained jobs, the git write guard that refuses
   commits and pushes by default, the `--read-only` file policy for investigation jobs,
+  `start --gpu` to give a GPU measurement job the host's GPU device nodes,
   and the security and
   token rules.
 ---
@@ -329,6 +330,7 @@ node "$OFF" doctor                       # verify bridge, DSH_HOME, model, MCP c
 node "$OFF" window                       # is DeepSeek pricing peak or off-peak right now?
 node "$OFF" start "<self-contained task>" --cwd "$PWD" --label audit-licensing
 node "$OFF" start "<investigation, nothing may change>" --read-only --label root-cause
+node "$OFF" start "<CUDA/Vulkan/wgpu measurement>" --gpu --cwd "$PWD" --label gpu-bench  # sees the real GPU
 node "$OFF" start "<batch job>" --cwd "$PWD" --defer-to-off-peak --detach  # wait for half price
 node "$OFF" start --prompt-file task.md --cwd "$PWD" --label from-file     # long prompt from a file
 node "$OFF" start - --cwd "$PWD" < task.md                                 # prompt from stdin
@@ -371,7 +373,7 @@ only for an explicit `-`. Text given both as an argument and with `--prompt-file
 | :--- | :--- | :--- |
 | `doctor` | Checks node, bridge, `DSH_HOME`, model patch, the pro model block (`deepseek-v4-pro` refused, pin not pro), MCP config, job-store writability, workspace grouping, `resume` support (the bridge's `--probe` reports `resumeSessionId` and the Harness ACP agent advertises `session/resume`), and whether every project entry still matches the package. | `0` ok, `1` fail |
 | `window` | Reports whether DeepSeek pricing is peak or off-peak right now, and when it next flips — see "Off-peak planning" below. | `0` |
-| `start` | Writes the job, spawns the worker, waits up to `--wait-session-ms` (default 25000) for a session id. The prompt comes from the positional argument, from `--prompt-file FILE` / `-f FILE`, or from stdin (`-`, or no prompt argument on a non-interactive stdin); use the file/stdin forms for anything multi-line. `--detach` returns instantly. `--read-only` pins the job to the Harness's read-only file policy, so it cannot modify a file; `--allow-git-write` lifts the git write guard instead, and the two are mutually exclusive. `--defer-to-off-peak`: if pricing is currently peak, the worker sleeps until off-peak before it does anything else (job sits in `state: scheduled`, cancelable the whole time); a no-op if already off-peak. `--timeout-ms N` (default `DEEPSEEK_MCP_TIMEOUT_MS`, 15 min) is a wall-clock cap from `startedAt` (from the off-peak wake for a deferred job), boot included: shortly before it the worker cancels the session (keeping its partial answer) and, if the turn does not end, kills the bridge and its `dsh` child, then records `state: timed_out`, `stopReason: wall_timeout`. Files the job wrote stay in its cwd; `resume` continues the session. | `0` |
+| `start` | Writes the job, spawns the worker, waits up to `--wait-session-ms` (default 25000) for a session id. The prompt comes from the positional argument, from `--prompt-file FILE` / `-f FILE`, or from stdin (`-`, or no prompt argument on a non-interactive stdin); use the file/stdin forms for anything multi-line. `--detach` returns instantly. `--read-only` pins the job to the Harness's read-only file policy, so it cannot modify a file; `--allow-git-write` lifts the git write guard instead, and the two are mutually exclusive. `--gpu` binds the host's GPU device nodes into the job's sandbox (section 8). `--defer-to-off-peak`: if pricing is currently peak, the worker sleeps until off-peak before it does anything else (job sits in `state: scheduled`, cancelable the whole time); a no-op if already off-peak. `--timeout-ms N` (default `DEEPSEEK_MCP_TIMEOUT_MS`, 15 min) is a wall-clock cap from `startedAt` (from the off-peak wake for a deferred job), boot included: shortly before it the worker cancels the session (keeping its partial answer) and, if the turn does not end, kills the bridge and its `dsh` child, then records `state: timed_out`, `stopReason: wall_timeout`. Files the job wrote stay in its cwd; `resume` continues the session. | `0` |
 | `status` | Job state, session id, elapsed time; `--log` adds the worker log. | `0` |
 | `result` | Final report text, then the deterministic failure-triage block when the job ended in error (a code rule matches the recorded error and names the next step; it never resumes anything). A `timed_out` job's text is its partial answer, then the wall-clock line. `--json` carries the structured result. | `0` done, `1` error or timed_out, `2` still running |
 | `guard` | The job's git write guard state, plus any refs a guarded push landed in the sandbox instead of the real remote. | `0` |
@@ -386,7 +388,7 @@ only for an explicit `-`. Text given both as an argument and with `--prompt-file
 Every command accepts `--json`. Flags by command: `--cwd DIR` (start, resume, sessions),
 `--mcp-config FILE` (start, resume, mcp-servers), `--label NAME` and `--timeout-ms N`
 (start, resume; `wait` takes `--timeout-ms` too), `--read-only` / `--allow-git-write`
-(start, resume), `--session ID` (resume), `--prompt-file FILE` / `-f FILE` (start, resume, update),
+(start, resume), `--gpu` (start, resume; a resumed `--gpu` job keeps it), `--session ID` (resume), `--prompt-file FILE` / `-f FILE` (start, resume, update),
 `--permission allow|reject`, `--detach`, `--wait-session-ms N`, and `--defer-to-off-peak`
 (start only), `--all` (list, sync-workspace), `--dry-run` and `--wait-ms N`
 (sync-workspace), `--log` (status), `--tz IANA_NAME` (window), and `--model ID` / `--effort LEVEL` (start, resume;
@@ -525,6 +527,22 @@ the job that missed it is redone.
   implemented five unrequested fixes under one (2026-09-17, `public/`, later committed as `8a99260`).
   Keep the flag for anything whose deliverable is a diagnosis; it is mutually exclusive with
   `--allow-git-write`, because a commit needs writes.
+- **A GPU job needs `--gpu`; without it the job has no GPU at all.** Shell commands in a job run under
+  Bubblewrap, whose profile mounts a fresh `/dev`: no `/dev/nvidia*`, no `/dev/dri`, so `nvidia-smi`
+  fails with "couldn't communicate with the NVIDIA driver", CUDA (Warp, PyTorch) reports 0 devices,
+  and Vulkan or wgpu silently fall back to a software adapter — measurements that differ from the
+  owner's machine. `start --gpu` (or `DEEPSEEK_MCP_GPU=1` for the bridge) adds a `--patch` overlay
+  on the `sandbox` row that runs `.agents/mcp-deepseek/bwrap-gpu.sh` as the Bubblewrap runner; it
+  keeps the profile and file policy unchanged and adds one `--dev-bind` for each of `/dev/nvidia<N>`,
+  `/dev/nvidiactl`, `/dev/nvidia-uvm`, `/dev/nvidia-uvm-tools`, `/dev/nvidia-modeset` and `/dev/dri`
+  that exists on the host. Nothing else is widened: Vulkan ICD files (`/usr/share/vulkan`,
+  `/etc/vulkan`) and the driver libraries are already visible read-only through the profile's host
+  root. It composes with `--read-only` and `--allow-git-write`. The job's `FilePolicy:` line ends
+  with `; GPU device nodes bound: ...`, and `doctor` has a `gpu passthrough (--gpu)` line. Linux with
+  `bwrap` only. A tool that writes a cache under `$HOME` (Warp's kernel cache in `~/.cache/warp`)
+  still needs a writable location: in a write job point it at `/tmp` or the workspace
+  (`WARP_CACHE_PATH=/tmp/warp-cache`). Under `--read-only` nothing is writable, not even `/tmp`, so
+  `wp.init()` fails with EROFS before it counts devices: run Warp jobs without `--read-only`.
 - **A delegated job cannot commit or push by default — that is a barrier, not a request.** The
   bridge installs a git write guard before it spawns the job: `core.hooksPath` points at hooks that
   refuse `git commit`, `git commit --amend`, merge commits, and `git push`, and `remote.origin.pushurl`

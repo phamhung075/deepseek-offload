@@ -942,6 +942,7 @@ async function runWorker(jobId) {
       env: {
         DEEPSEEK_MCP_ALLOW_GIT_WRITE: job.allowGitWrite === true ? '1' : '0',
         DEEPSEEK_MCP_READ_ONLY: job.readOnly === true ? '1' : '0',
+        DEEPSEEK_MCP_GPU: job.gpu === true ? '1' : '0',
       },
       onProgress: (params) => {
         const announce = SESSION_ANNOUNCE_PATTERN.exec(typeof params.message === 'string' ? params.message : '')
@@ -1190,6 +1191,7 @@ function describeJob(job, { full = false } = {}) {
   else if (job.allowGitWrite === true) lines.push('git       writes allowed (--allow-git-write)')
   if (typeof job.filePolicy === 'string') lines.push(`files     ${job.filePolicy}`)
   else if (job.readOnly === true) lines.push('files     read-only requested (--read-only)')
+  if (typeof job.filePolicy !== 'string' && job.gpu === true) lines.push('gpu       device nodes requested (--gpu)')
   lines.push(...describeModelLines(job))
   lines.push(describeProjectRules(job))
   if (job.mcpConfig) lines.push(`mcp       ${job.mcpConfig}`)
@@ -1272,6 +1274,8 @@ async function commandStart(positional, flags) {
     // Read-only is the whole point of an investigation job, so it is a flag the
     // runner enforces through the job's file policy, not a sentence in a prompt.
     readOnly: flags['read-only'] === true,
+    // The sandbox's fresh /dev hides the GPU; --gpu binds its device nodes back.
+    gpu: flags.gpu === true,
     // Null keeps the acp profile pin and the provider's default effort (high).
     model,
     effort,
@@ -1348,7 +1352,7 @@ const RESUME_PROMPT = [
  * @param positional - `[jobId, ...extraInstructionWords]`, or only the extra
  *   instructions when `--session` names the session directly.
  * @param flags - `--session ID --cwd DIR` for a session with no job record,
- *   plus `--label`, `--timeout-ms`, `--read-only`, `--allow-git-write`, `--mcp-config`, `--json`.
+ *   plus `--label`, `--timeout-ms`, `--read-only`, `--allow-git-write`, `--gpu`, `--mcp-config`, `--json`.
  * @returns process exit code.
  */
 async function commandResume(positional, flags) {
@@ -1371,6 +1375,7 @@ async function commandResume(positional, flags) {
       permission: DEFAULT_PERMISSION,
       allowGitWrite: false,
       readOnly: false,
+      gpu: false,
       projectRulesSkipped: false,
       timeoutMs: DEFAULT_TIMEOUT_MS,
     }
@@ -1437,6 +1442,7 @@ async function commandResume(positional, flags) {
     permission: base.permission ?? DEFAULT_PERMISSION,
     allowGitWrite,
     readOnly,
+    gpu: flags.gpu === true || base.gpu === true,
     model,
     effort,
     timeoutMs: typeof flags['timeout-ms'] === 'string' ? Number(flags['timeout-ms']) : (base.timeoutMs ?? DEFAULT_TIMEOUT_MS),
@@ -2017,6 +2023,33 @@ function probeBridge(serverPath) {
   }
 }
 
+/**
+ * Doctor verdict for `start --gpu`: the bridge's Bubblewrap runner must be
+ * executable, `bwrap` must be on PATH, and the detail names the GPU device
+ * nodes a job would see. A host with no GPU node passes: --gpu binds nothing there.
+ * @returns `[ok, detail]` for the doctor's push.
+ */
+function describeGpuPassthrough() {
+  const runner = path.join(fs.realpathSync(path.dirname(BRIDGE_SERVER)), 'bwrap-gpu.sh')
+  try {
+    fs.accessSync(runner, fs.constants.X_OK)
+  } catch {
+    return [false, `${runner} is missing or not executable — update the package: install.sh --update`]
+  }
+  if (spawnSync('bwrap', ['--version'], { stdio: 'ignore' }).status !== 0) {
+    return [false, 'bwrap is not on PATH — --gpu jobs would fail to start their sandboxed commands']
+  }
+  let nodes = []
+  try {
+    nodes = fs.readdirSync('/dev').filter((name) => /^nvidia(\d+|ctl|-uvm|-uvm-tools|-modeset)$/.test(name) || name === 'dri').sort()
+  } catch {
+    /* no /dev to read: no nodes */
+  }
+  return [true, nodes.length === 0
+    ? 'runner ready, but this host has no GPU device node — --gpu binds nothing here'
+    : `runner ready — --gpu binds /dev/${nodes.join(' /dev/')} into the job's sandbox (default: none)`]
+}
+
 /** Package files the installer links into a project, relative to both roots. */
 const PROJECT_CODE_ENTRIES = [
   path.join('.agents', 'mcp-deepseek', 'server.cjs'),
@@ -2148,6 +2181,8 @@ async function commandDoctor(_positional, flags) {
   push('read-only delegation', hasBase, hasBase
     ? 'acp composes @deepseek-ai/dsh-base — --read-only pins sandbox-policy to read-only through a --patch overlay'
     : `acp bundles (${acpBundles.join(', ') || 'none'}) omit @deepseek-ai/dsh-base — verify the overlay still targets a sandbox-policy row before trusting --read-only`)
+
+  push('gpu passthrough (--gpu)', ...describeGpuPassthrough())
 
   const mcpConfig = process.env.DEEPSEEK_MCP_CONFIG || ''
   if (mcpConfig === '') {
@@ -2291,6 +2326,9 @@ function usage() {
                                  --read-only  pin the job to the read-only file policy,
                                    so it cannot modify a file at all (default:
                                    workspace-write, mutations inside the workspace)
+                                 --gpu  bind the host's GPU device nodes (/dev/nvidia*,
+                                   /dev/dri) into the job's bwrap sandbox, for CUDA,
+                                   Vulkan or wgpu compute (default: no GPU in the sandbox)
                                  --model deepseek-flash  model for this job (default:
                                    the acp profile pin). deepseek-v4-pro and every
                                    other "pro" id are refused (owner ruling 2026-11-07)
@@ -2314,7 +2352,8 @@ function usage() {
                                  (use it for any text with backticks). --session ID --cwd DIR resumes
                                  a session with no job record; --label --timeout-ms
                                    (the same wall-clock cap, from the resume)
-                                 --read-only --allow-git-write --mcp-config
+                                 --read-only --allow-git-write --gpu (a --gpu job
+                                   resumes with the GPU) --mcp-config
                                  --no-project-rules (the rules line is added again,
                                    from the file's current content)
                                  --model --effort (default: the original job's; a
@@ -2348,6 +2387,8 @@ Environment: DSH_HOME, DEEPSEEK_MCP_DEFAULT_CWD, DEEPSEEK_MCP_PERMISSION,
              whose task genuinely must commit or push; --allow-git-write sets it),
              DEEPSEEK_MCP_READ_ONLY (=1 pins a job to the read-only file policy;
              --read-only sets it),
+             DEEPSEEK_MCP_GPU (=1 binds the GPU device nodes into the sandbox;
+             --gpu sets it),
              DEEPSEEK_WORKSPACE_ATTACH (=0 to stop asking the GUI to group jobs),
              DEEPSEEK_WORKSPACE_ATTACH_DIR, DEEPSEEK_WORKSPACE_ATTACH_WAIT_MS,
              DSH_OFFLOAD_JOB_DIR, DSH_GUI_URL
