@@ -148,10 +148,14 @@ node "$R" start "<prompt>" [--prompt-file FILE] [-f FILE] [--cwd DIR]
                            [--permission allow|reject] [--timeout-ms N]
                            [--defer-to-off-peak] [--detach] [--read-only]
                            [--allow-git-write] [--wait-session-ms N] [--json]
+                           [--stall-ms N] [--on-stall flag|cancel|resume]
+                                        no-progress watchdog: no session record or live
+                                        frame for N ms (default 15 min, 0 = off) is a stall
 node "$R" wait   <jobId> [--timeout-ms N] [--json]
                                         print the header, then block until the job settles
                                         (default limit: the job's timeout + 2 min; exit 2
-                                        when it gives up with the job still running)
+                                        when it gives up with the job still running, exit 3
+                                        when the job is stalled)
 node "$R" update <jobId> "<new info>"   steer a running job
 node "$R" cancel <jobId>                stop it outright
 node "$R" resume <jobId> ["<extra>"]    continue an interrupted job's session in a new job

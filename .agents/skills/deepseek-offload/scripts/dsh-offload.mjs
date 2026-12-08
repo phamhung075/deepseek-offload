@@ -51,6 +51,7 @@ import { readPromptText } from './lib/prompt-file.mjs'
 import { resolveModelFlags, describeModelLines, ModelFlagError, isBlockedModel, JOB_MODELS, SAFE_MODEL } from './lib/model-effort.mjs'
 import { jobSocketPath } from './lib/job-socket.mjs'
 import { jobRunBegin, jobSettleDeadline, jobWallDeadline, stopLeadMs, WAIT_TIMED_OUT_EXIT } from './lib/wait-deadline.mjs'
+import { checkJobStall, DEFAULT_STALL_MS, describeStall, jobStallMs, jobStallPolicy, parseStallMs, parseStallPolicy, WAIT_STALLED_EXIT } from './lib/stall-watch.mjs'
 import { recordJobStore, lookupJobStore } from './lib/job-index.mjs'
 import {
   appendControlLine,
@@ -236,7 +237,7 @@ function isActiveState(state) {
 
 /** A settled job whose result is not a finished answer: `result` and `wait` exit 1. */
 function isFailedState(state) {
-  return state === 'error' || state === 'timed_out'
+  return state === 'error' || state === 'timed_out' || state === 'stalled'
 }
 
 // ---------------------------------------------------------------------------
@@ -909,6 +910,7 @@ async function runWorker(jobId) {
   let updateServer
   let socketPath
   let livenessFile = null
+  const stall = { policy: jobStallPolicy(job), timer: null, busy: false, stopped: null }
   try {
     // A --defer-to-off-peak start: sleep here (worker already spawned and cancel-able
     // via forceKillWorkerTree, since no bridge/socket exists yet to accept a graceful
@@ -926,7 +928,7 @@ async function runWorker(jobId) {
     // starts `lead` early so the job has settled by the deadline itself.
     wall.timer = setTimeout(() => {
       wall.expired = true
-      stopAtWallClock(jobId, wall, bridge, () => announced).catch(() => {})
+      stopJobTurn(jobId, wall, bridge, () => announced).catch(() => {})
     }, Math.max(0, wall.deadline - wall.lead - Date.now()))
 
     // The bridge announces the id of the session it created as a progress
@@ -962,6 +964,10 @@ async function runWorker(jobId) {
     updateServer = await startUpdateSocket(jobId, bridge)
     socketPath = updateServer.address()
     updateJob(jobId, { state: 'running', workerStartedAt: Date.now() })
+    if (jobStallMs(job) > 0) {
+      const every = Math.min(30_000, Math.max(1_000, Math.floor(jobStallMs(job) / 5)))
+      stall.timer = setInterval(() => { watchStall(jobId, stall, wall, bridge, () => announced).catch(() => {}) }, every)
+    }
 
     // A resumed job already knows its session, so there is nothing to discover.
     const resumeSessionId = typeof job.resumeSessionId === 'string' ? job.resumeSessionId : null
@@ -1026,6 +1032,15 @@ async function runWorker(jobId) {
 
     const outcome = await agentCall
     const finishedAt = Date.now()
+    if (stall.stopped !== null) {
+      const partial = outcome.error ? parseAgentResult(outcome.error.message || String(outcome.error)) : parseAgentResult(outcome.value.text)
+      recordStall(jobId, job, stall, {
+        sessionId: partial.sessionId ?? announced ?? discovered,
+        body: outcome.error ? '' : partial.body,
+        finishedAt,
+      })
+      return 1
+    }
     if (wall.expired) {
       const partial = outcome.error ? parseAgentResult(outcome.error.message || String(outcome.error)) : parseAgentResult(outcome.value.text)
       recordWallTimeout(jobId, job, wall, {
@@ -1075,7 +1090,8 @@ async function runWorker(jobId) {
   } catch (error) {
     const message = error && error.message ? error.message : String(error)
     try {
-      if (wall.expired) recordWallTimeout(jobId, job, wall, { sessionId: announced, body: '', finishedAt: Date.now() })
+      if (stall.stopped !== null) recordStall(jobId, job, stall, { sessionId: announced, body: '', finishedAt: Date.now() })
+      else if (wall.expired) recordWallTimeout(jobId, job, wall, { sessionId: announced, body: '', finishedAt: Date.now() })
       else updateJob(jobId, { state: 'error', error: message, finishedAt: Date.now() })
     } catch {
       /* the job file may be unreadable if it was deleted mid-run */
@@ -1083,6 +1099,7 @@ async function runWorker(jobId) {
     return 1
   } finally {
     clearTimeout(wall.timer)
+    clearInterval(stall.timer)
     unpublishWorkerLiveness(livenessFile)
     let sockPath
     if (updateServer !== undefined) {
@@ -1096,21 +1113,22 @@ async function runWorker(jobId) {
     } catch {
       /* the socket file is already gone */
     }
+    if (stall.stopped !== null && stall.policy === 'resume') resumeStalledJob(jobId)
   }
 }
 
 const SYMBOL_PENDING = Symbol('pending')
 
 /**
- * Stop a job at its wall-clock deadline: ask its session to cancel, which keeps the
- * partial answer, then kill the bridge and its ACP child if the turn has not ended
- * by half the lead. Files the agent already wrote stay in the job's cwd.
+ * Stop a job's turn (wall-clock deadline or stall policy): ask its session to cancel,
+ * which keeps the partial answer, then kill the bridge and its ACP child if the turn
+ * has not ended by half the lead. Files the agent already wrote stay in the job's cwd.
  * @param jobId - the job.
  * @param wall - the worker's deadline state (`lead`, `agentCall`).
  * @param bridge - the job's bridge, or undefined before it spawned.
  * @param announcedSession - the session id the bridge announced, if any.
  */
-async function stopAtWallClock(jobId, wall, bridge, announcedSession) {
+async function stopJobTurn(jobId, wall, bridge, announcedSession) {
   if (bridge === undefined) return
   let sessionId = announcedSession()
   try {
@@ -1150,6 +1168,88 @@ function recordWallTimeout(jobId, job, wall, { sessionId, body, finishedAt }) {
     resultFile: path.relative(PROJECT_ROOT, resultFile(jobId)),
   })
 }
+
+/**
+ * One watchdog tick: flag a stall on the record (and clear it when progress
+ * resumes); under `--on-stall cancel|resume`, stop the turn once.
+ * @param jobId - the job.
+ * @param stall - the worker's stall state (`policy`, `timer`, `busy`, `stopped`).
+ * @param wall - the worker's deadline state, shared with {@link stopJobTurn}.
+ * @param bridge - the job's bridge.
+ * @param announcedSession - the session id the bridge announced, if any.
+ */
+async function watchStall(jobId, stall, wall, bridge, announcedSession) {
+  if (stall.busy || stall.stopped !== null || wall.expired) return
+  stall.busy = true
+  try {
+    const job = readJob(jobId)
+    const check = await checkJobStall(job, { home: DSH_HOME })
+    if (check === null) return
+    if (!check.stalled) {
+      if (job.stalled) {
+        updateJob(jobId, { stalled: null })
+        process.stderr.write(`stall cleared: progress resumed at ${new Date(check.lastActivityAt).toISOString()}\n`)
+      }
+      return
+    }
+    if (!job.stalled) {
+      updateJob(jobId, { stalled: { at: Date.now(), lastActivityAt: check.lastActivityAt, reason: check.reason, policy: stall.policy } })
+      process.stderr.write(`stalled: ${describeStall(check, humanDuration)} (--on-stall ${stall.policy})\n`)
+    }
+    if (stall.policy === 'flag') return
+    stall.stopped = check
+    clearInterval(stall.timer)
+    await stopJobTurn(jobId, wall, bridge, announcedSession)
+  } finally {
+    stall.busy = false
+  }
+}
+
+/**
+ * Record a job stopped by its stall policy.
+ * @param jobId - the job.
+ * @param job - the record the worker started from.
+ * @param stall - the worker's stall state; `stopped` holds the check that fired.
+ * @param outcome - `sessionId`, the partial answer `body`, and `finishedAt`.
+ */
+function recordStall(jobId, job, stall, { sessionId, body, finishedAt }) {
+  const next = stall.policy === 'resume'
+    ? 'the runner resumes it once, as a job with --on-stall cancel'
+    : `\`resume ${jobId}\` continues the session`
+  const message = `stopped by the stall watchdog (--stall-ms ${jobStallMs(job)}, --on-stall ${stall.policy}): `
+    + `${describeStall(stall.stopped, humanDuration)}; files it wrote are left in ${job.cwd}; ${next}`
+  fs.writeFileSync(resultFile(jobId), body === '' ? `${message}\n` : `${body}\n\n---\n${message}\n`)
+  updateJob(jobId, {
+    state: 'stalled',
+    stopReason: 'stalled',
+    error: message,
+    sessionId: sessionId ?? null,
+    finishedAt,
+    elapsedMs: finishedAt - job.startedAt,
+    resultChars: body.length,
+    resultFile: path.relative(PROJECT_ROOT, resultFile(jobId)),
+  })
+}
+
+/**
+ * `--on-stall resume`: continue a stalled job's session once, in a new job whose
+ * own policy is `cancel`, so a second stall stops instead of looping.
+ * @param jobId - the stalled job, already recorded as `stalled`.
+ */
+function resumeStalledJob(jobId) {
+  if (typeof readJob(jobId).sessionId !== 'string') return
+  const out = spawnSync(process.execPath, [fileURLToPath(import.meta.url), 'resume', jobId, '--json', '--on-stall', 'cancel'], {
+    cwd: PROJECT_ROOT,
+    env: { ...process.env, DSH_OFFLOAD_JOB_DIR: JOB_ROOT, DSH_BRIDGE_PROJECT_ROOT: PROJECT_ROOT },
+    encoding: 'utf8',
+  })
+  if (out.status !== 0) {
+    updateJob(jobId, { autoResumeError: (out.stderr || out.stdout || `exit ${out.status}`).trim().split('\n')[0] })
+    return
+  }
+  process.stderr.write(`stalled job resumed once as ${readJob(jobId).resumedBy}\n`)
+}
+
 // The bridge's `session=<id>` progress message (server.cjs onSessionId).
 const SESSION_ANNOUNCE_PATTERN = /^session=(\S+)$/
 // How long the worker waits for that announcement before it falls back to
@@ -1169,7 +1269,34 @@ function modelFlagsOrFail(flags, base = null) {
   }
 }
 
-function describeJob(job, { full = false } = {}) {
+/**
+ * `--stall-ms` / `--on-stall`, validated before any job record is written; a
+ * resume inherits the source job's values.
+ * @param flags - parsed flags.
+ * @param base - the job being resumed, or null.
+ * @returns `{ stallMs, onStall }` for the record.
+ */
+function stallFlagsOrFail(flags, base = null) {
+  try {
+    return {
+      stallMs: typeof flags['stall-ms'] === 'string' ? parseStallMs(flags['stall-ms']) : (base === null ? DEFAULT_STALL_MS : jobStallMs(base)),
+      onStall: typeof flags['on-stall'] === 'string' ? parseStallPolicy(flags['on-stall']) : (base === null ? 'flag' : jobStallPolicy(base)),
+    }
+  } catch (error) {
+    fail(error.message)
+  }
+}
+
+/** The live stall check for a status or wait; null when it does not apply or cannot be read. */
+async function liveStall(job) {
+  try {
+    return await checkJobStall(job, { home: DSH_HOME })
+  } catch {
+    return null
+  }
+}
+
+function describeJob(job, { full = false, stall = null } = {}) {
   const lines = [
     `job       ${job.jobId}${job.label ? `  (${job.label})` : ''}`,
     `state     ${job.state}`,
@@ -1184,6 +1311,11 @@ function describeJob(job, { full = false } = {}) {
     const remaining = job.deferredUntil - Date.now()
     lines.push(`deferred  starts ${new Date(job.deferredUntil).toISOString()} (off-peak)`
       + (remaining > 0 ? `, in ${humanDuration(remaining)}` : ', any moment now'))
+  }
+  if (stall !== null && stall.stalled) lines.push(`STALLED   ${describeStall(stall, humanDuration)} (--on-stall ${jobStallPolicy(job)})`)
+  else if (stall !== null && stall.reason !== null) lines.push(`quiet     ${humanDuration(stall.quietMs)}: ${stall.reason}`)
+  if (isActiveState(job.state) && job.state !== 'scheduled') {
+    lines.push(`watchdog  ${jobStallMs(job) === 0 ? 'off (--stall-ms 0)' : `stall after ${humanDuration(jobStallMs(job))} without progress, --on-stall ${jobStallPolicy(job)}`}`)
   }
   if (job.stopReason) lines.push(`stop      ${job.stopReason}`)
   if (job.workspace) lines.push(`workspace ${job.workspace}`)
@@ -1280,6 +1412,7 @@ async function commandStart(positional, flags) {
     model,
     effort,
     timeoutMs: typeof flags['timeout-ms'] === 'string' ? Number(flags['timeout-ms']) : DEFAULT_TIMEOUT_MS,
+    ...stallFlagsOrFail(flags),
     sessionId: null,
     startedAt: now,
     finishedAt: null,
@@ -1446,6 +1579,7 @@ async function commandResume(positional, flags) {
     model,
     effort,
     timeoutMs: typeof flags['timeout-ms'] === 'string' ? Number(flags['timeout-ms']) : (base.timeoutMs ?? DEFAULT_TIMEOUT_MS),
+    ...stallFlagsOrFail(flags, base),
     resumeOf: source === null ? null : source.jobId,
     resumeSessionId: sessionId,
     sessionId,
@@ -1470,16 +1604,17 @@ async function commandResume(positional, flags) {
   return 0
 }
 
-function commandStatus(positional, flags) {
+async function commandStatus(positional, flags) {
   ensureDirs()
   const jobId = positional[0]
   if (jobId === undefined) fail('status requires a job id')
   const job = reconcileJob(readJob(jobId))
+  const stall = await liveStall(job)
   if (flags.json === true) {
-    print(job, true)
+    print({ ...job, stall }, true)
     return 0
   }
-  process.stdout.write(`${describeJob(job)}\n`)
+  process.stdout.write(`${describeJob(job, { stall })}\n`)
   if (job.state === 'running') {
     process.stdout.write(`progress  ${job.progressChars} chars streamed at last notification\n`)
     process.stdout.write('\nThe GUI lists this session but cannot show it running; follow it with:\n')
@@ -1657,11 +1792,15 @@ async function forceKillWorkerTree(pid) {
  * Stop a running job outright — no redirect message, unlike `update`. Tries a graceful
  * cancel through the worker's socket first (interrupts the live session cleanly, the
  * worker settles to `state: cancelled` on its own); falls back to killing the worker's
- * process tree directly if the socket is unreachable or rejects.
+ * process tree directly if the socket is unreachable or rejects, or if the job has not
+ * settled `CANCEL_SETTLE_MS` after the session accepted the cancel (a hung session).
  * @param positional - `[jobId]`.
  * @param flags - `--json` prints the response object.
  * @returns process exit code: 0 cancelled (or already finished), 1 on failure.
  */
+/** How long `cancel` waits for a gracefully cancelled job to settle before killing it. */
+const CANCEL_SETTLE_MS = 15_000
+
 async function commandCancel(positional, flags) {
   ensureDirs()
   const jobId = positional[0]
@@ -1689,23 +1828,25 @@ async function commandCancel(positional, flags) {
 
   if (graceful) {
     // Give the worker a moment to settle to a terminal state on disk before reporting.
-    const deadline = Date.now() + 15_000
+    const deadline = Date.now() + CANCEL_SETTLE_MS
     while (Date.now() < deadline) {
       job = reconcileJob(readJob(jobId))
       if (!isActiveState(job.state)) break
       await new Promise((resolve) => setTimeout(resolve, 500))
     }
-    if (flags.json === true) {
-      print({ jobId, ok: true, mode: 'graceful', state: job.state }, true)
+    if (!isActiveState(job.state)) {
+      if (flags.json === true) {
+        print({ jobId, ok: true, mode: 'graceful', state: job.state }, true)
+        return 0
+      }
+      process.stdout.write(`job ${jobId} cancelled gracefully (state=${job.state}).\n`)
       return 0
     }
-    process.stdout.write(isActiveState(job.state)
-      ? `cancel requested for job ${jobId}; it hasn't settled yet — check \`status ${jobId}\` shortly.\n`
-      : `job ${jobId} cancelled gracefully (state=${job.state}).\n`)
-    return 0
+    gracefulError = `the session accepted the cancel but the job did not settle within ${humanDuration(CANCEL_SETTLE_MS)}`
   }
 
-  // The graceful path failed (no live socket, or the bridge rejected it) — force-stop.
+  // The graceful path failed (no live socket, the bridge rejected it, or a hung
+  // session never ended its turn) — force-stop.
   if (typeof job.pid === 'number') await forceKillWorkerTree(job.pid)
   if (typeof job.bridgePid === 'number') await forceKillWorkerTree(job.bridgePid)
   updateJob(jobId, { state: 'cancelled', error: null, finishedAt: Date.now() })
@@ -1719,7 +1860,7 @@ async function commandCancel(positional, flags) {
     return 0
   }
   process.stdout.write(
-    `job ${jobId} force-cancelled (graceful cancel unavailable: ${gracefulError}).\n`,
+    `job ${jobId} force-cancelled (graceful cancel failed: ${gracefulError}).\n`,
   )
   return 0
 }
@@ -1745,10 +1886,16 @@ async function commandWait(positional, flags) {
 
   let lastState = job.state
   let lastLine = Date.now()
+  let lastStallCheck = 0
   while (isActiveState(job.state)) {
     if (Date.now() > deadline) {
       process.stderr.write(`dsh-offload: wait timed out after ${timeoutMs}ms; job ${jobId} is still ${job.state} (exit ${WAIT_TIMED_OUT_EXIT}).\n`)
       return WAIT_TIMED_OUT_EXIT
+    }
+    if (Date.now() - lastStallCheck >= WAIT_STALL_CHECK_MS) {
+      lastStallCheck = Date.now()
+      const stall = await liveStall(job)
+      if (stall !== null && stall.stalled) return reportStalledWait(job, stall, flags)
     }
     await new Promise((resolve) => setTimeout(resolve, 2_000))
     job = reconcileJob(readJob(jobId))
@@ -1765,7 +1912,35 @@ async function commandWait(positional, flags) {
     }
   }
   if (human) process.stdout.write('\n')
-  return commandResult([jobId], flags)
+  const code = await commandResult([jobId], flags)
+  if (job.state !== 'stalled') return code
+  if (human && typeof job.resumedBy === 'string') process.stdout.write(`\nresumed   once as ${job.resumedBy}: wait ${job.resumedBy}\n`)
+  return WAIT_STALLED_EXIT
+}
+
+/** How often `wait` runs the stall check while the job is active. */
+const WAIT_STALL_CHECK_MS = 10_000
+
+/**
+ * End a `wait` on a job that is still active but no longer progressing, so the
+ * orchestrator is woken; the job itself keeps its `--on-stall` policy.
+ * @param job - the job record.
+ * @param stall - the live check that found the stall.
+ * @param flags - `--json`.
+ * @returns {@link WAIT_STALLED_EXIT}.
+ */
+function reportStalledWait(job, stall, flags) {
+  if (flags.json === true) {
+    print({ jobId: job.jobId, state: job.state, stalled: true, stall, sessionId: job.sessionId ?? null }, true)
+  } else {
+    process.stdout.write(`STALLED   ${describeStall(stall, humanDuration)}\n`)
+  }
+  const policy = jobStallPolicy(job)
+  const next = policy === 'flag'
+    ? `\`cancel ${job.jobId}\` then \`resume ${job.jobId}\`, or keep waiting`
+    : `the runner applies --on-stall ${policy}; \`status ${job.jobId}\``
+  process.stderr.write(`dsh-offload: job ${job.jobId} is ${job.state} but stalled (exit ${WAIT_STALLED_EXIT}); ${next}.\n`)
+  return WAIT_STALLED_EXIT
 }
 
 function commandList(positional, flags) {
@@ -2338,6 +2513,13 @@ function usage() {
                                  --timeout-ms N  wall-clock cap from the start (from the
                                    off-peak wake when deferred), boot included; the job is
                                    stopped and ends timed_out, its files left in the cwd
+                                 --stall-ms N  no-progress watchdog (default 900000 = 15 min,
+                                   0 = off): no new session record or live frame for N ms
+                                   flags the job stalled; an open tool call whose process
+                                   is still alive is not a stall
+                                 --on-stall flag|cancel|resume  what the worker does on a
+                                   stall (default flag: status/wait report it; cancel: stop,
+                                   ends stalled; resume: stop, then resume once)
                                  --detach  --wait-session-ms N  --json
                                  --defer-to-off-peak   if pricing is peak now, wait for
                                    off-peak before running (half price); no-op if already off-peak
@@ -2356,18 +2538,21 @@ function usage() {
                                    resumes with the GPU) --mcp-config
                                  --no-project-rules (the rules line is added again,
                                    from the file's current content)
+                                 --stall-ms --on-stall (default: the original job's)
                                  --model --effort (default: the original job's; a
                                    job that ran on v4-pro resumes on deepseek-flash) --json
   status <jobId> [--json] [--log]   job state, session id and GUI follow-up
   result <jobId> [--json]      final report text, plus the deterministic failure
                                triage when the job ended in error; exit 1 for
-                               error and timed_out
+                               error, timed_out and stalled
   guard  <jobId> [--json]      git write guard state, and any refs the job pushed
                                into its sandbox instead of the real remote
   wait   <jobId> [--timeout-ms N] [--json]
                                block until the job settles, then print the result;
                                default limit is the job's own timeout + 2 min;
-                               exit 2 when it gives up with the job still running
+                               exit 2 when it gives up with the job still running,
+                               exit 3 when the job is stalled (still running with no
+                               progress for its --stall-ms, or stopped by --on-stall)
   update <jobId> "<new info>" [--json]  steer a running job onto the right track
                                  --prompt-file FILE, -f FILE, or - (stdin) give the
                                  message without the shell (use it for backticks)
@@ -2462,7 +2647,7 @@ async function main() {
       process.exitCode = await commandResume(positional, flags)
       return
     case 'status':
-      process.exitCode = commandStatus(positional, flags)
+      process.exitCode = await commandStatus(positional, flags)
       return
     case 'result':
       process.exitCode = await commandResult(positional, flags)
