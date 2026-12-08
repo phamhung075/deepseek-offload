@@ -152,8 +152,9 @@ Why this shape:
    without them a pipeline exits with `head`'s status, so a failed `wait` (for example an unknown
    job id) "completes" with empty output and exit 0 (observed 2026-11-07); `exit $rc` hands the
    runner's code to the background notification. `wait` exits 0 (job done) or 1 (job failed, or
-   unknown id) once the job settled, and 2 when it gave up while the job still runs: a `2` is not
-   "job ended", start a new waiter. Without `--timeout-ms` it waits as long as the job itself may
+   unknown id) once the job settled, 2 when it gave up while the job still runs: a `2` is not
+   "job ended", start a new waiter; and 3 when the job is **stalled** (see "No-progress
+   watchdog" in §5): read `status`, then `cancel` and `resume` it, or start a new waiter. Without `--timeout-ms` it waits as long as the job itself may
    run (the job's own `--timeout-ms`, from its off-peak wake for a deferred job, plus 2 minutes);
    pass `--timeout-ms` only to give up sooner. `status` and
    `result` exit 1 on an unknown id. A job id the caller's own store lacks is looked up in the
@@ -340,7 +341,7 @@ node "$OFF" update  <jobId> -f note.md    # any text with backticks: from a file
 node "$OFF" cancel  <jobId>               # stop outright, no redirect
 node "$OFF" resume  <jobId> ["<extra>"]    # continue an interrupted job's session in a new job
 node "$OFF" resume  <jobId> -f extra.md   # extra instructions with backticks: from a file (or `- < extra.md`)
-node "$OFF" wait    <jobId>                 # as long as the job may run; exit 2 if still running
+node "$OFF" wait    <jobId>                 # as long as the job may run; exit 2 if still running, 3 if stalled
 node "$OFF" list    --all
 node "$OFF" sessions --cwd "$PWD"        # sessions in the shared store the GUI lists
 node "$OFF" mcp-servers --mcp-config "$PWD/.mcp.json"   # which MCP tools the child would get
@@ -371,21 +372,46 @@ only for an explicit `-`. Text given both as an argument and with `--prompt-file
 | :--- | :--- | :--- |
 | `doctor` | Checks node, bridge, `DSH_HOME`, model patch, the pro model block (`deepseek-v4-pro` refused, pin not pro), MCP config, job-store writability, workspace grouping, `resume` support (the bridge's `--probe` reports `resumeSessionId` and the Harness ACP agent advertises `session/resume`), and whether every project entry still matches the package. | `0` ok, `1` fail |
 | `window` | Reports whether DeepSeek pricing is peak or off-peak right now, and when it next flips — see "Off-peak planning" below. | `0` |
-| `start` | Writes the job, spawns the worker, waits up to `--wait-session-ms` (default 25000) for a session id. The prompt comes from the positional argument, from `--prompt-file FILE` / `-f FILE`, or from stdin (`-`, or no prompt argument on a non-interactive stdin); use the file/stdin forms for anything multi-line. `--detach` returns instantly. `--read-only` pins the job to the Harness's read-only file policy, so it cannot modify a file; `--allow-git-write` lifts the git write guard instead, and the two are mutually exclusive. `--defer-to-off-peak`: if pricing is currently peak, the worker sleeps until off-peak before it does anything else (job sits in `state: scheduled`, cancelable the whole time); a no-op if already off-peak. `--timeout-ms N` (default `DEEPSEEK_MCP_TIMEOUT_MS`, 15 min) is a wall-clock cap from `startedAt` (from the off-peak wake for a deferred job), boot included: shortly before it the worker cancels the session (keeping its partial answer) and, if the turn does not end, kills the bridge and its `dsh` child, then records `state: timed_out`, `stopReason: wall_timeout`. Files the job wrote stay in its cwd; `resume` continues the session. | `0` |
-| `status` | Job state, session id, elapsed time; `--log` adds the worker log. | `0` |
-| `result` | Final report text, then the deterministic failure-triage block when the job ended in error (a code rule matches the recorded error and names the next step; it never resumes anything). A `timed_out` job's text is its partial answer, then the wall-clock line. `--json` carries the structured result. | `0` done, `1` error or timed_out, `2` still running |
+| `start` | Writes the job, spawns the worker, waits up to `--wait-session-ms` (default 25000) for a session id. The prompt comes from the positional argument, from `--prompt-file FILE` / `-f FILE`, or from stdin (`-`, or no prompt argument on a non-interactive stdin); use the file/stdin forms for anything multi-line. `--detach` returns instantly. `--read-only` pins the job to the Harness's read-only file policy, so it cannot modify a file; `--allow-git-write` lifts the git write guard instead, and the two are mutually exclusive. `--defer-to-off-peak`: if pricing is currently peak, the worker sleeps until off-peak before it does anything else (job sits in `state: scheduled`, cancelable the whole time); a no-op if already off-peak. `--timeout-ms N` (default `DEEPSEEK_MCP_TIMEOUT_MS`, 15 min) is a wall-clock cap from `startedAt` (from the off-peak wake for a deferred job), boot included: shortly before it the worker cancels the session (keeping its partial answer) and, if the turn does not end, kills the bridge and its `dsh` child, then records `state: timed_out`, `stopReason: wall_timeout`. Files the job wrote stay in its cwd; `resume` continues the session. `--stall-ms N` and `--on-stall flag\|cancel\|resume` set the no-progress watchdog (below). | `0` |
+| `status` | Job state, session id, elapsed time, the watchdog setting, and a `STALLED` line when the job runs without progress (`--json`: the `stall` object); `--log` adds the worker log. | `0` |
+| `result` | Final report text, then the deterministic failure-triage block when the job ended in error (a code rule matches the recorded error and names the next step; it never resumes anything). A `timed_out` or `stalled` job's text is its partial answer, then the stop line. `--json` carries the structured result. | `0` done, `1` error, timed_out or stalled, `2` still running |
 | `guard` | The job's git write guard state, plus any refs a guarded push landed in the sandbox instead of the real remote. | `0` |
 | `update` | Relays new information (the trailing text, `--prompt-file FILE` / `-f FILE`, or `-` for stdin) to a **running** job's live session via a per-job Unix socket, interrupting and redirecting it (same mechanism as `deepseek_update_session`, over IPC since the worker is a separate detached process). The socket sits next to the job record; when that path would pass the 108-byte Unix socket limit (a deep checkout such as a 4genthub seat worktree), it goes to `$XDG_RUNTIME_DIR/dsh-offload/` or `/tmp/dsh-offload-<uid>/` instead, and the job record's `socketPath` names it. Fails clearly if the job isn't running, the session isn't discovered yet, or the worker is gone. | `0` delivered, `1` failed/rejected |
 | `cancel` | Stops a running job outright — no redirect. Tries the same graceful socket path as `update` (bare cancel, no message) first, so the worker settles to `state: cancelled` on its own; falls back to killing the worker's process group and its bridge's (`bridgePid`; `SIGTERM` then `SIGKILL`) if the socket is unreachable. Idempotent — cancelling an already-finished job just reports its state. | `0` always (idempotent) |
 | `resume` | Continues a finished, failed, or interrupted job's DeepSeek session in a **new** job through ACP `session/resume`: same session id, conversation history, `cwd`, git write guard, and file policy. The first turn tells the agent its run was interrupted, to re-check the workspace for partial edits, and to finish the original task; trailing text, `--prompt-file FILE` / `-f FILE`, or `-` (stdin) is appended as extra instructions. Refuses a job that is still active (worker alive) or never recorded a session id; `--session ID --cwd DIR` resumes a session found with `sessions` that has no job record. The new job records `resumeOf`, the original `resumedBy`. | `0` launched, `1` refused |
-| `wait` | Prints the job header at once — session id included — then polls until the job settles, with one line per state change and a heartbeat every 15s, and prints the result. Without `--timeout-ms` it waits until the job's own wall-clock timeout + 2 min. `Ctrl-C` stops waiting, not the job. | as `result`; `2` when it gives up with the job still running |
+| `wait` | Prints the job header at once — session id included — then polls until the job settles, with one line per state change and a heartbeat every 15s, and prints the result. Without `--timeout-ms` it waits until the job's own wall-clock timeout + 2 min. It runs the stall check every 10 s and stops at the first stall, printing a `STALLED` line. `Ctrl-C` stops waiting, not the job. | as `result`; `2` when it gives up with the job still running; `3` when the job is stalled (still running without progress, or ended `stalled`) |
 | `list` | Recent jobs, newest first; `--all` for every job. | `0` |
 | `sessions` | Raw session list for the shared store. | `0` |
 | `mcp-servers` | Resolves what MCP servers a job would receive, without running one. | `0`, `1` on bad config |
 
+### No-progress watchdog
+
+A live worker process is not evidence that its job progresses (job-20261208-050223-804f:
+the session's turn ended `aborted: disposed` at 04:05 UTC, yet the worker, `status running`
+and the backgrounded `wait` stayed up for an hour). Every running job is checked for progress:
+
+- **Progress** is a new record in the session log (assistant message, tool call, step end, …),
+  a new frame on its live stream channel (streamed reasoning or text), or a bridge progress
+  notification. The job is **stalled** when none arrives for `--stall-ms N` (default 900000 =
+  15 min; `0` turns the watchdog off).
+- **A long tool call is not a stall**: when the log's last open record is a `tool/call` and a
+  process started since that call is still alive under the job's bridge (a build, a test run),
+  the job is reported `quiet … bash call running` instead.
+- **A turn that ended without the job settling** (the log ends with `turn/end`) is a stall
+  after 2 minutes, whatever `--stall-ms` says.
+- `status` prints `STALLED   17m without progress since <time>: <reason>`; `wait` prints the
+  same line and exits **3**, so the orchestrator is woken. The worker records `stalled` on
+  the job (cleared again if progress resumes).
+- `--on-stall flag` (default) only reports. `--on-stall cancel` stops the turn (cancel, then
+  kill the bridge and its `dsh` child) and ends the job `state: stalled`, `stopReason: stalled`,
+  its partial answer and files kept. `--on-stall resume` does the same, then resumes the
+  session once as a new job with `--on-stall cancel`, so a second stall stops instead of
+  looping; `wait` on the first job prints `resumed   once as <jobId>`.
+- `resume` inherits the source job's `--stall-ms` and `--on-stall` unless given.
+
 Every command accepts `--json`. Flags by command: `--cwd DIR` (start, resume, sessions),
-`--mcp-config FILE` (start, resume, mcp-servers), `--label NAME` and `--timeout-ms N`
-(start, resume; `wait` takes `--timeout-ms` too), `--read-only` / `--allow-git-write`
+`--mcp-config FILE` (start, resume, mcp-servers), `--label NAME`, `--timeout-ms N`,
+`--stall-ms N` and `--on-stall POLICY` (start, resume; `wait` takes `--timeout-ms` too), `--read-only` / `--allow-git-write`
 (start, resume), `--session ID` (resume), `--prompt-file FILE` / `-f FILE` (start, resume, update),
 `--permission allow|reject`, `--detach`, `--wait-session-ms N`, and `--defer-to-off-peak`
 (start only), `--all` (list, sync-workspace), `--dry-run` and `--wait-ms N`
@@ -574,6 +600,8 @@ the job that missed it is redone.
 | `ACP request timed out ... initialize (3 of 3 boot attempts)` | `dsh` could not boot while the machine was busy, three times, so no turn ran and no tokens were spent. A boot that times out is repeated by itself, so one failed boot no longer ends a job. Wait for the load to drop and start again, or raise `DEEPSEEK_MCP_INIT_TIMEOUT_MS`. |
 | Job `state: error`, worker gone | Worker died (crash/reboot) — read `scratch/dsh-offload/jobs/<jobId>.worker.log`. |
 | `wait` times out (exit 2), job still running | Not stuck, and not finished: start a new waiter (drop a short `--timeout-ms`); check `status`, or follow the session log with `scripts/session-tail.mjs <jobId> --watch`. |
+| `wait` exits 3, `status` shows `STALLED` | The job made no progress for its `--stall-ms` (or its turn ended without the job settling). Follow the log (`scripts/session-tail.mjs <jobId>`) to see the last activity, then `cancel <jobId>` and `resume <jobId>`; start the next job with `--on-stall resume` to have the runner do that once. |
+| Job `state: stalled`, `stopReason: stalled` | `--on-stall cancel` or `resume` stopped it after a stall. Its partial answer is in `result`, its files in the cwd; `resume <jobId>` continues it (with `--on-stall resume` the runner already did, see `resumedBy`). |
 | Job `state: timed_out`, `stopReason: wall_timeout` | The job reached its `--timeout-ms` wall-clock cap (boot included). Its partial answer is in `result`, its files in the cwd: `resume <jobId>` continues it, or split the task. |
 | Result ends mid-sentence | ACP prompt timeout (`DEEPSEEK_MCP_TIMEOUT_MS`) — split the job or raise it. |
 | Job's `FilePolicy:` line says `read-only` and the child reports denied writes | The `--read-only` flag working as intended: the sandbox refused the mutation. Drop the flag only if the job genuinely must change files. |
