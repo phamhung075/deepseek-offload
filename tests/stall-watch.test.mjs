@@ -300,6 +300,21 @@ test('--on-stall resume stops the job and resumes it once with --on-stall cancel
   assert.equal(readRecord(fx, record.resumedBy).state, 'stalled')
 })
 
+test('cancel kills a hung child whose session accepts the cancel but never ends its turn', () => {
+  const fx = fixture('kill')
+  const jobId = start(fx, ['--stall-ms', '0'])
+  const deadline = Date.now() + 20_000
+  while ((!fs.existsSync(fx.env.STUB_PIDS) || readRecord(fx, jobId).sessionId === null) && Date.now() < deadline) spawnSync('sleep', ['0.3'])
+  const cancelled = run(fx, ['cancel', jobId])
+  assert.equal(cancelled.status, 0, cancelled.stderr)
+  assert.match(cancelled.stdout, /force-cancelled \(graceful cancel failed: the session accepted the cancel but the job did not settle/)
+  const record = readRecord(fx, jobId)
+  assert.equal(record.state, 'cancelled')
+  spawnSync('sleep', ['0.5'])
+  assert.equal(alive(stubPids(fx)[0]), false, 'the ACP child was stopped')
+  assert.equal(alive(record.pid), false, 'the worker was stopped')
+})
+
 test('a long tool call with a live process and no output is not a stall', () => {
   const fx = fixture('tool', { tool: true })
   const jobId = start(fx, ['--stall-ms', '2000'])

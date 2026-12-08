@@ -1786,11 +1786,15 @@ async function forceKillWorkerTree(pid) {
  * Stop a running job outright — no redirect message, unlike `update`. Tries a graceful
  * cancel through the worker's socket first (interrupts the live session cleanly, the
  * worker settles to `state: cancelled` on its own); falls back to killing the worker's
- * process tree directly if the socket is unreachable or rejects.
+ * process tree directly if the socket is unreachable or rejects, or if the job has not
+ * settled `CANCEL_SETTLE_MS` after the session accepted the cancel (a hung session).
  * @param positional - `[jobId]`.
  * @param flags - `--json` prints the response object.
  * @returns process exit code: 0 cancelled (or already finished), 1 on failure.
  */
+/** How long `cancel` waits for a gracefully cancelled job to settle before killing it. */
+const CANCEL_SETTLE_MS = 15_000
+
 async function commandCancel(positional, flags) {
   ensureDirs()
   const jobId = positional[0]
@@ -1818,23 +1822,25 @@ async function commandCancel(positional, flags) {
 
   if (graceful) {
     // Give the worker a moment to settle to a terminal state on disk before reporting.
-    const deadline = Date.now() + 15_000
+    const deadline = Date.now() + CANCEL_SETTLE_MS
     while (Date.now() < deadline) {
       job = reconcileJob(readJob(jobId))
       if (!isActiveState(job.state)) break
       await new Promise((resolve) => setTimeout(resolve, 500))
     }
-    if (flags.json === true) {
-      print({ jobId, ok: true, mode: 'graceful', state: job.state }, true)
+    if (!isActiveState(job.state)) {
+      if (flags.json === true) {
+        print({ jobId, ok: true, mode: 'graceful', state: job.state }, true)
+        return 0
+      }
+      process.stdout.write(`job ${jobId} cancelled gracefully (state=${job.state}).\n`)
       return 0
     }
-    process.stdout.write(isActiveState(job.state)
-      ? `cancel requested for job ${jobId}; it hasn't settled yet — check \`status ${jobId}\` shortly.\n`
-      : `job ${jobId} cancelled gracefully (state=${job.state}).\n`)
-    return 0
+    gracefulError = `the session accepted the cancel but the job did not settle within ${humanDuration(CANCEL_SETTLE_MS)}`
   }
 
-  // The graceful path failed (no live socket, or the bridge rejected it) — force-stop.
+  // The graceful path failed (no live socket, the bridge rejected it, or a hung
+  // session never ended its turn) — force-stop.
   if (typeof job.pid === 'number') await forceKillWorkerTree(job.pid)
   if (typeof job.bridgePid === 'number') await forceKillWorkerTree(job.bridgePid)
   updateJob(jobId, { state: 'cancelled', error: null, finishedAt: Date.now() })
@@ -1848,7 +1854,7 @@ async function commandCancel(positional, flags) {
     return 0
   }
   process.stdout.write(
-    `job ${jobId} force-cancelled (graceful cancel unavailable: ${gracefulError}).\n`,
+    `job ${jobId} force-cancelled (graceful cancel failed: ${gracefulError}).\n`,
   )
   return 0
 }
