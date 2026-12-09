@@ -232,7 +232,7 @@ test('a job allowed to write history in a linked worktree gets its git directory
   assert.match(overlay, /mode: !!js process\.env\.DSH_PERMISSION_MODE \?\? 'workspace-write'/)
   assert.match(overlay, /workspaceRoot: !!js process\.cwd\(\)/)
   // The common directory holds the worktree's own, so it is the one grant.
-  assert.ok(overlay.includes(`extraWritableRoots: ${JSON.stringify([fx.gitRoot])}`), overlay)
+  assert.ok(overlay.includes(`additionalWritableRoots: ${JSON.stringify([fx.gitRoot])}`), overlay)
   assert.ok(text.includes(`plus the git directory ${fx.gitRoot}`), text)
 })
 

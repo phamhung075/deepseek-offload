@@ -633,7 +633,7 @@ function ensureGitRootsPatch(roots) {
     + '  config:\n'
     + "    mode: !!js process.env.DSH_PERMISSION_MODE ?? 'workspace-write'\n"
     + '    workspaceRoot: !!js process.cwd()\n'
-    + `    extraWritableRoots: ${JSON.stringify(roots)}\n`
+    + `    additionalWritableRoots: ${JSON.stringify(roots)}\n`
   const digest = crypto.createHash('sha256').update(source).digest('hex').slice(0, 16)
   const file = path.join(DSH_HOME, `offload-git-roots-${digest}.cordis.yml`)
   try {
