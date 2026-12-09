@@ -464,6 +464,31 @@ The window math is pure and self-contained (`isPeakAt`/`nextPeakStart`/`nextOffP
 `dsh-offload.mjs`) — no dependency on system timezone for the underlying decision, only for
 `window`'s human-readable display (`--tz`, default: system timezone via `Intl`).
 
+### Real spend: account balance snapshots
+
+Token counts times a rate table miss peak pricing and other consumers of the key. The real spend
+comes from DeepSeek's only account endpoint, `GET /user/balance`
+([api-docs.deepseek.com/api/get-user-balance](https://api-docs.deepseek.com/api/get-user-balance)):
+
+```sh
+node "$OFF" balance                                   # balance per currency (total, granted, topped_up)
+node "$OFF" balance --json                            # the same, machine-readable
+node "$OFF" balance --snapshot ~/ledger/balance.jsonl # also append one line per currency:
+#   {"at":"<ISO UTC>","is_available":true,"currency":"USD","total_balance":"20.17","granted_balance":"0.00","topped_up_balance":"20.17"}
+```
+
+The key is `DEEPSEEK_API_KEY`, resolved as dsh resolves it (`$DSH_HOME/.credentials.yaml` `refs`,
+the environment, `<cwd>/.env`, `$DSH_HOME/.env`); it is never printed or written. Exit 1 on a
+missing key or HTTP/auth failure, 4 when DeepSeek reports `is_available: false`.
+
+Caveats for whoever differences the snapshots:
+
+- `total_balance(t0) - total_balance(t1)` is the **account-wide** spend in that window: every
+  consumer of the account at real prices, peak included. It is not one job's cost when several
+  run at once.
+- A top-up raises the balance. The caller must exclude it: subtract the rise in
+  `topped_up_balance` (and a rise in `granted_balance`) between the two snapshots.
+
 ---
 
 ## 6. Giving the DeepSeek child the same MCP servers you have
