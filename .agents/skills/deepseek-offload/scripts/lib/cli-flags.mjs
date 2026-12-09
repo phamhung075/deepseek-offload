@@ -60,6 +60,7 @@ export const COMMAND_FLAGS = Object.freeze({
   'sync-workspace': Object.freeze({ name: 'sync-workspace', boolean: ['all', 'dry-run', 'json'], value: ['wait-ms'] }),
   doctor: Object.freeze({ name: 'doctor', boolean: ['json'], value: ['cwd'] }),
   window: Object.freeze({ name: 'window', boolean: ['json'], value: ['tz'] }),
+  balance: Object.freeze({ name: 'balance', boolean: ['json'], value: ['snapshot'] }),
 })
 
 /**

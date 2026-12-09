@@ -60,6 +60,7 @@ import {
   unpublishWorkerLiveness,
 } from './lib/worker-liveness.mjs'
 import { triageJob, renderTriageBlock } from './lib/triage.mjs'
+import { appendSnapshot, BalanceError, fetchBalance, formatBalance, resolveApiKey, snapshotRecords } from './lib/balance.mjs'
 import { applyProjectRules, describeProjectRules, findProjectRules, gitTopLevel, PROJECT_RULES_RELATIVE } from './lib/project-rules.mjs'
 
 // ---------------------------------------------------------------------------
@@ -2479,12 +2480,41 @@ function commandWindow(_positional, flags) {
   return 0
 }
 
+async function commandBalance(_positional, flags) {
+  const resolved = resolveApiKey()
+  if (resolved.key === null) {
+    fail(`no DEEPSEEK_API_KEY found (looked in: ${resolved.tried.join(', ')})`)
+  }
+  let parsed
+  try {
+    parsed = await fetchBalance({ apiKey: resolved.key })
+  } catch (error) {
+    fail(error instanceof BalanceError ? error.message : `balance failed: ${error && error.message ? error.message : String(error)}`)
+  }
+  if (typeof flags.snapshot === 'string') {
+    const records = snapshotRecords(parsed, new Date().toISOString())
+    appendSnapshot(flags.snapshot, records)
+    process.stderr.write(`dsh-offload: appended ${records.length} snapshot line(s) to ${flags.snapshot}\n`)
+  }
+  if (flags.json === true) {
+    print({ is_available: parsed.isAvailable, balance_infos: parsed.balances }, true)
+  } else {
+    process.stdout.write(formatBalance(parsed))
+  }
+  return parsed.isAvailable ? 0 : 4
+}
+
 function usage() {
   process.stdout.write(`dsh-offload — background DeepSeek delegation through the MCP bridge
 
   doctor [--cwd DIR] [--json]  verify bridge, DSH_HOME, acp model, MCP config and job store,
                                and name the project rules file jobs in DIR would read
   window [--tz IANA] [--json]  DeepSeek peak/off-peak status now, and when it next flips
+  balance [--json] [--snapshot FILE.jsonl]
+                               DeepSeek account balance per currency (GET /user/balance);
+                               --snapshot appends one JSON line per currency, stamped
+                               "at" (UTC), so two snapshots difference to the spend.
+                               Exit 1 on HTTP/auth failure, 4 when is_available is false
   start "<prompt>" [flags]     launch a background job; prints job id + session id
                                  --prompt-file FILE, -f FILE   read the prompt from FILE
                                    (use this for multi-line prompts: backticks and
@@ -2681,6 +2711,9 @@ async function main() {
       return
     case 'window':
       process.exitCode = commandWindow(positional, flags)
+      return
+    case 'balance':
+      process.exitCode = await commandBalance(positional, flags)
       return
     case undefined:
     case 'help':
