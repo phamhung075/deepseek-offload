@@ -12,6 +12,7 @@ update, or applied by hand on a machine where the installer cannot run.
 | --- | --- | --- |
 | `acp` profile pins the delegation model | [`profiles/acp.cordis.patch.yml`](profiles/acp.cordis.patch.yml) | always |
 | `acp` profile declares its model catalog | [`profiles/acp.cordis.patch.yml`](profiles/acp.cordis.patch.yml) | always |
+| `acp` provider retries a broken DeepSeek stream | [`profiles/acp.cordis.patch.yml`](profiles/acp.cordis.patch.yml) | always |
 | Web profile loads the workspace plugin | [`profiles/web.cordis.patch.yml`](profiles/web.cordis.patch.yml) | always |
 | `read_image_vision` subagent in the `standard` preset | [`patches/standard-preset-read-image-vision.patch`](patches/standard-preset-read-image-vision.patch) | `--with-vision-subagent` |
 
@@ -67,6 +68,32 @@ Verify: `dsh --profile acp --dump-config` shows the `llm-deepseek` row with that
 `dsh-offload doctor` prints `ok  model accepts images`. Because the patch replaces rather than
 extends the catalog, an id the file omits stops being selectable in that profile — where the
 provider later adds a model, add it here too.
+
+### The same row retries a broken stream inside the turn
+
+The Harness retries a model request only for `EMPTY_RESPONSE`, `RATE_LIMIT`, `SERVER`, `TIMEOUT` and
+`TRANSPORT` unless the provider row says otherwise. DeepSeek's Messages stream also breaks in the
+middle of one response, and each of these used to end the whole job with `Internal error: turn failed`:
+
+| Error | Code | Seen as |
+| --- | --- | --- |
+| `DeepSeek Messages stream: tool input is invalid JSON` | `MALFORMED_RESPONSE` | the stream stalls mid tool call, then closes the block and the message with the arguments cut off |
+| `DeepSeek Messages stream: duplicate message_start` | `MALFORMED_RESPONSE` | after a stall, a second response starts on the same connection |
+| `DeepSeek Messages stream ended before message_stop` | `STREAM_CLOSED` | the connection ends mid-response |
+
+The parser is right to reject each one; the response is unusable, and a failed attempt is never
+written to the session, so repeating the request is safe. The managed row adds both codes:
+
+```yaml
+    retryPolicy:
+      mode: normal
+      maxRetries: 5
+      retryableCodes: ['EMPTY_RESPONSE', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT', 'STREAM_CLOSED', 'MALFORMED_RESPONSE']
+```
+
+Verify: `dsh --profile acp --dump-config` lists the seven codes under the `llm-deepseek` row's
+`retryPolicy`. A job that still fails this way after five retries is classified `transient-stream` by
+the runner's failure triage, with `dsh-offload resume <jobId>` as the next step.
 
 ## 3. The web profile loads the workspace plugin
 

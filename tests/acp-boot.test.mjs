@@ -177,3 +177,19 @@ test('triage tells a failed boot from a turn that ran out of time', () => {
   assert.equal(turn.kind, 'timeout')
   assert.match(turn.advice, /--timeout-ms 1800000/)
 })
+
+test('triage names a broken DeepSeek stream transient and advises resume', () => {
+  const recorded = [
+    'DeepSeek agent run failed: Internal error: turn failed: DeepSeek Messages stream: tool input is invalid JSON',
+    'DeepSeek agent run failed: Internal error: turn failed: DeepSeek Messages stream: duplicate message_start',
+    'DeepSeek agent run failed: Internal error: turn failed: DeepSeek Messages stream ended before message_stop',
+    'DeepSeek agent run failed: Internal error: turn failed: DeepSeek Messages SSE contains invalid JSON',
+  ]
+  for (const error of recorded) {
+    const triage = triageJob('job-s', { state: 'error', error: `DeepSeek returned partial output before failing:\n\nx\n\n---\n${error}` })
+    assert.equal(triage.kind, 'transient-stream', error)
+    assert.equal(triage.source, 'rule')
+    assert.match(triage.advice, /dsh-offload resume job-s/)
+  }
+  assert.equal(triageJob('job-u', { state: 'error', error: 'DeepSeek agent run failed: Internal error: turn failed: boom' }).kind, 'unknown')
+})

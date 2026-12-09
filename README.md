@@ -268,6 +268,7 @@ Bridge and runner environment (all optional):
 | `session/new` fails with a bare `Internal error` | A forwarded MCP server failed to start (DSH does not name it): run `mcp-servers --mcp-config <file>`. |
 | `references unset environment variable X` | A forwarded server's config uses `${X}` and the bridge's environment lacks it. |
 | `dsh --profile acp exited with code …` | The `acp` profile cannot initialize: run `dsh --profile acp --dump-config` and read the error. |
+| A job error carrying `DeepSeek Messages stream: …` (`tool input is invalid JSON`, `duplicate message_start`, `ended before message_stop`) | The provider broke one response mid-stream. The managed `acp` row retries it inside the turn ([harness/README.md](harness/README.md#the-same-row-retries-a-broken-stream-inside-the-turn)); if it still fails, triage says `transient-stream`: `resume` the job. |
 | A job error carrying `EROFS` / `EACCES` / `permission denied` | The failure-triage block classifies it as an `environment` failure (code rule, no key needed): fix the path/permissions, then `resume`. |
 
 ## Tests
