@@ -662,6 +662,82 @@ function acpCatalogBlock(model) {
 }
 
 /**
+ * Keys a hand-edited catalog carries besides the ones the installer writes.
+ *
+ * The catalog belongs to the profile's author: an unknown key is configuration
+ * this installer does not understand (a token budget, a sampling default), so a
+ * rewrite keeps it rather than dropping it.
+ * @param block - the fenced block currently in the file, fences included.
+ * @param model - the pinned model id whose entry is read.
+ * @returns the kept model-entry keys and config keys, each with its own lines.
+ */
+function catalogKeptKeys(block, model) {
+  const lines = block.split('\n')
+  const indentOf = line => line.length - line.trimStart().length
+  const keyOf = line => /^([A-Za-z0-9_.-]+):/.exec(line.trim())?.[1]
+  const keysBetween = (from, to, keyIndent, generated) => {
+    const kept = []
+    for (let index = from; index < to; index += 1) {
+      const line = lines[index]
+      if (line.trim() === '' || indentOf(line) !== keyIndent) continue
+      const name = keyOf(line)
+      if (name === undefined || generated.has(name)) continue
+      const captured = [line]
+      for (let next = index + 1; next < to; next += 1) {
+        if (lines[next].trim() !== '' && indentOf(lines[next]) <= keyIndent) break
+        captured.push(lines[next])
+      }
+      while (captured.length > 1 && captured.at(-1).trim() === '') captured.pop()
+      kept.push({ name, lines: captured })
+    }
+    return kept
+  }
+
+  const modelRow = lines.findIndex(line => /^\s*-\s+id:\s*(\S+)\s*$/.exec(line)?.[1] === model)
+  if (modelRow === -1) return { model: [], config: [] }
+  const rowIndent = indentOf(lines[modelRow])
+  let modelEnd = modelRow + 1
+  while (modelEnd < lines.length && (lines[modelEnd].trim() === '' || indentOf(lines[modelEnd]) > rowIndent)) modelEnd += 1
+  const modelKeys = keysBetween(modelRow + 1, modelEnd, rowIndent + 2, new Set(['id', 'name', 'inputModalities']))
+
+  const providerRow = lines.findIndex(line => line.trim() === '- id: llm-deepseek')
+  let configKeys = []
+  if (providerRow !== -1) {
+    let providerEnd = providerRow + 1
+    while (providerEnd < lines.length && (lines[providerEnd].trim() === '' || indentOf(lines[providerEnd]) > 0)) providerEnd += 1
+    const config = lines.findIndex((line, index) => index > providerRow && index < providerEnd
+      && indentOf(line) === 2 && line.trim() === 'config:')
+    if (config !== -1) {
+      let configEnd = config + 1
+      while (configEnd < providerEnd && (lines[configEnd].trim() === '' || indentOf(lines[configEnd]) > 2)) configEnd += 1
+      configKeys = keysBetween(config + 1, configEnd, 4, new Set(['models', 'retryPolicy']))
+    }
+  }
+  return { model: modelKeys, config: configKeys }
+}
+
+/**
+ * The managed catalog block with the author's unknown keys carried over.
+ * @param block - the fenced block currently in the file, fences included.
+ * @param model - the pinned model id.
+ * @returns the block to write and the `kept` log lines for its keys.
+ */
+function mergeCatalogBlock(block, model) {
+  const kept = catalogKeptKeys(block, model)
+  const lines = acpCatalogBlock(model).split('\n')
+  const nameIndex = lines.findIndex((line, index) => index > 0 && /^\s*name:/.test(line))
+  if (nameIndex !== -1) lines.splice(nameIndex + 1, 0, ...kept.model.flatMap(key => key.lines))
+  lines.splice(-1, 0, ...kept.config.flatMap(key => key.lines))
+  return {
+    block: lines.join('\n'),
+    log: [
+      ...kept.model.map(key => `kept ${key.name} on ${model}`),
+      ...kept.config.map(key => `kept ${key.name} on llm-deepseek`),
+    ],
+  }
+}
+
+/**
  * Ensure the `acp` profile's catalog declares the pinned model and its retry policy.
  *
  * Without this row the pin still works but is text-only: it names an id the
@@ -672,17 +748,21 @@ function acpCatalogBlock(model) {
 function ensureAcpCatalog(file) {
   const source = readText(file)
   const pinned = acpModel()
-  const block = acpCatalogBlock(pinned)
   if (source.includes(CATALOG_BEGIN)) {
-    if (stripFencedBlock(source, CATALOG_BEGIN, CATALOG_END).block === block) {
+    const current = stripFencedBlock(source, CATALOG_BEGIN, CATALOG_END).block
+    const merged = mergeCatalogBlock(current, pinned)
+    if (merged.block === current) {
       log(`unchanged  ${file} (managed model catalog)`)
       return
     }
+    for (const line of merged.log) log(line)
+    writeBlock(file, CATALOG_BEGIN, CATALOG_END, merged.block)
+    return
   } else if (new RegExp(`^\\s*- id: ${pinned}\\s*$`, 'm').test(source)) {
     log(`unchanged  ${file} (a catalog entry already declares ${pinned})`)
     return
   }
-  writeBlock(file, CATALOG_BEGIN, CATALOG_END, block)
+  writeBlock(file, CATALOG_BEGIN, CATALOG_END, acpCatalogBlock(pinned))
 }
 
 /** Ensure the web profile loads this package's workspace plugin. */
