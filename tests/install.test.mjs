@@ -8,10 +8,12 @@
  */
 
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { afterEach, test } from 'node:test'
+import { fileURLToPath } from 'node:url'
 import {
   ACP_RETRYABLE_CODES, acpCatalogBlock, acpCatalogRows, applyOrchestratorRule, hasRows, linkEntry, projectLinks,
   removeOrchestratorRule, ruleInjection, RULE_BEGIN, RULE_END,
@@ -21,6 +23,7 @@ import {
 const FENCE = '# bridge: begin'
 const FENCE_END = '# bridge: end'
 const RULE_BLOCK = [RULE_BEGIN, '## Orchestrator rule — test', '', 'Body.', RULE_END].join('\n')
+const CONFIGURE = fileURLToPath(new URL('../install/configure.mjs', import.meta.url))
 
 const roots = []
 afterEach(() => {
@@ -64,6 +67,82 @@ test('the managed acp row retries a broken DeepSeek stream inside the turn', () 
   const listed = (text) => text.match(/retryableCodes: \[(.*)\]/)[1]
   const profile = readFileSync(new URL('../harness/profiles/acp.cordis.patch.yml', import.meta.url), 'utf8')
   assert.equal(listed(profile), listed(block), 'the reference profile and the installer list the same codes')
+})
+
+/**
+ * A temporary profile whose acp patch holds `catalog`, plus a project dir.
+ * @returns the home, project, and patch paths.
+ */
+function seededProfile(catalog) {
+  const root = scratch('catalog')
+  const home = join(root, 'home')
+  const project = join(root, 'project')
+  const patch = join(home, 'profiles', 'acp', 'cordis.patch.yml')
+  mkdirSync(project, { recursive: true })
+  seed(join(home, 'profiles', 'web', 'cordis.patch.yml'), '[]\n')
+  seed(patch, catalog)
+  return { home, project, patch }
+}
+
+/** Run the installer against a temporary profile; nothing outside it is touched. */
+function configure(home, project) {
+  return spawnSync(process.execPath, [CONFIGURE, '--dsh-home', home, '--project', project, '--no-project-links', '--no-agent-rule'], {
+    encoding: 'utf8',
+    env: { ...process.env, DSH_HOME: home, DSH_BIN: process.execPath },
+  })
+}
+
+test('a kept key on the pinned model entry survives configure', () => {
+  const catalog = acpCatalogBlock('deepseek-flash')
+    .replace('      - id: deepseek-flash\n', '      - id: deepseek-flash\n        maxTokens: 32768\n')
+  const { home, project, patch } = seededProfile(catalog)
+
+  const result = configure(home, project)
+
+  assert.equal(result.status, 0, result.stderr)
+  assert.match(readFileSync(patch, 'utf8'), /- id: deepseek-flash\n        name: DeepSeek-V4.1-Flash\n        maxTokens: 32768\n        inputModalities:/)
+  assert.match(result.stdout, /^kept maxTokens on deepseek-flash$/m)
+})
+
+test('a fresh profile gets exactly the managed catalog block', () => {
+  const { home, project, patch } = seededProfile('')
+  const block = acpCatalogBlock('deepseek-flash')
+  const [begin] = block.split('\n')
+  const end = block.split('\n').at(-1)
+
+  const result = configure(home, project)
+
+  assert.equal(result.status, 0, result.stderr)
+  assert.equal(stripFencedBlock(readFileSync(patch, 'utf8'), begin, end).block, block)
+})
+
+test('a second configure leaves the kept key and reports the catalog unchanged', () => {
+  const catalog = acpCatalogBlock('deepseek-flash')
+    .replace('      - id: deepseek-flash\n', '      - id: deepseek-flash\n        maxTokens: 32768\n')
+  const { home, project, patch } = seededProfile(catalog)
+
+  assert.equal(configure(home, project).status, 0)
+  const first = readFileSync(patch, 'utf8')
+  const second = configure(home, project)
+
+  assert.equal(second.status, 0, second.stderr)
+  assert.match(second.stdout, new RegExp(`^unchanged  ${patch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} \\(managed model catalog\\)$`, 'm'))
+  assert.equal(readFileSync(patch, 'utf8'), first)
+  assert.match(first, /maxTokens: 32768/)
+})
+
+test('a kept key under config survives configure in its original order', () => {
+  const catalog = acpCatalogBlock('deepseek-flash')
+    .replace('  config:\n', '  config:\n    temperature: 0.2\n    topP: 0.9\n')
+  const { home, project, patch } = seededProfile(catalog)
+
+  const result = configure(home, project)
+
+  assert.equal(result.status, 0, result.stderr)
+  assert.match(readFileSync(patch, 'utf8'), /    retryableCodes: \[.*\]\n    temperature: 0\.2\n    topP: 0\.9\n/)
+  assert.match(result.stdout, /^kept temperature on llm-deepseek$/m)
+  assert.match(result.stdout, /^kept topP on llm-deepseek$/m)
+  assert.match(configure(home, project).stdout, /^unchanged  .* \(managed model catalog\)$/m)
 })
 
 test('hasRows sees through comments and blank lines', () => {
